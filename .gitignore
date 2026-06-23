@@ -1,0 +1,8 @@
+Launcher/bin/
+Launcher/obj/
+*.user
+*.suo
+*.log
+.vs/
+.idea/
+.vscode/
