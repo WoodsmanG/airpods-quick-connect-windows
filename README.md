@@ -6,7 +6,7 @@
 
 - 支持 AirPods、AirPods Pro、AirPods Max 等名称中包含 `AirPods` 的已配对设备，不绑定蓝牙地址。
 - 无窗口连接；不会打开 Windows 设置页。
-- AirPods 正连接 iPhone 时，重置并重新启用它的 A2DP 服务，尝试让 Windows 取得连接。
+- 使用与 Windows 蓝牙设置和 ToothTrayCli 相同的驱动级 `KSPROPERTY_ONESHOT_RECONNECT` 请求连接；即使 AirPods 此前连接了 iPhone，也会让 Windows 主动尝试取得音频链路。
 - 自动选择新生成的 AirPods Stereo 端点，并设为默认播放、媒体和通信设备。
 - 连接后持续运行单实例 WASAPI 保活流。
 - 保活流使用当前设备的采样率与声道数，每秒插入 50 次正负交替的约 −90 dBFS 非零采样；听起来是静音，但不会被驱动当成全零流优化掉。
@@ -56,7 +56,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ## 工作原理
 
-Windows 仅切换默认音频端点时，不一定会把正连接其他设备的 AirPods 抢回来。本工具调用 Windows Bluetooth API，对目标耳机的 A2DP Audio Sink 服务执行短暂的禁用/启用周期，然后动态查找重新生成的音频端点。
+Windows 仅切换默认音频端点，或者禁用/启用已注册的 A2DP 服务，都不等于在设置页点击“连接”。本工具枚举目标 AirPods 的音频拓扑，通过底层蓝牙音频驱动的 `IKsControl` 接口发送 `KSPROPERTY_ONESHOT_RECONNECT` 请求；只有在旧版蓝牙栈没有响应时，才重建 A2DP Audio Sink 服务并再次发送请求。随后动态等待活动音频端点，将其设为默认设备。
 
 连接完成后，后台进程通过 WASAPI Shared Mode 持续提供极低幅度的非零音频流。相比真正的全零静音，这种方式更不容易被音频驱动或蓝牙栈优化掉，从而避免耳机进入 audio standby。
 

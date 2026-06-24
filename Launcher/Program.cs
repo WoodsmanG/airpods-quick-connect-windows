@@ -57,32 +57,38 @@ internal static class Program
                 return 0;
             }
 
-            using var device = BluetoothDevice.Open(deviceNameFilter);
+            // This is the same driver-level request used by ToothTrayCli and by the
+            // Bluetooth settings page. Toggling the registered A2DP service is not a
+            // connection request and, on newer Windows builds, can return success while
+            // leaving the audio endpoint unplugged.
+            string reconnectResult = BluetoothAudioConnector.RequestReconnect(deviceNameFilter);
+            AudioEndpoint? endpoint = WaitForActiveEndpoint(deviceNameFilter, TimeSpan.FromSeconds(12));
 
-            // Enabling an already registered A2DP service alone returns ERROR_INVALID_PARAMETER
-            // on this Windows 10 machine. A disable/enable cycle is the same effective reset as
-            // manually choosing Connect in Bluetooth settings, and can take ownership from iPhone.
-            int disableResult = device.SetServiceState(AudioSinkService, enabled: false);
-            Thread.Sleep(150);
-            int enableResult = device.SetServiceState(AudioSinkService, enabled: true);
-
-            AudioEndpoint? endpoint = null;
-            for (int attempt = 0; attempt < 12; attempt++)
+            int? disableResult = null;
+            int? enableResult = null;
+            if (endpoint is null)
             {
-                endpoint = AudioEndpoint.Find(deviceNameFilter, activeOnly: true);
-                if (endpoint is not null) break;
-                Thread.Sleep(250);
+                // Compatibility fallback for older Bluetooth stacks. Recreate the A2DP
+                // service, then send the real reconnect request again after its topology
+                // has had time to reappear.
+                using var device = BluetoothDevice.Open(deviceNameFilter);
+                disableResult = device.SetServiceState(AudioSinkService, enabled: false);
+                Thread.Sleep(300);
+                enableResult = device.SetServiceState(AudioSinkService, enabled: true);
+                Thread.Sleep(700);
+                reconnectResult += "; fallback=" + BluetoothAudioConnector.RequestReconnect(deviceNameFilter);
+                endpoint = WaitForActiveEndpoint(deviceNameFilter, TimeSpan.FromSeconds(20));
             }
 
             if (endpoint is null)
             {
-                WriteLog($"failed; A2DP disable={disableResult}, enable={enableResult}; no active audio endpoint");
+                WriteLog($"failed; reconnect={reconnectResult}; A2DP disable={disableResult}, enable={enableResult}; no active audio endpoint");
                 return 1;
             }
 
             AudioEndpoint.SetAsDefault(endpoint.Id);
             AudioKeepAlive.StartOrReplace(endpoint.Id);
-            WriteLog($"connected; A2DP disable={disableResult}, enable={enableResult}; selected {endpoint.Name} [{endpoint.Id}]");
+            WriteLog($"connected; reconnect={reconnectResult}; A2DP disable={disableResult}, enable={enableResult}; selected {endpoint.Name} [{endpoint.Id}]");
             return 0;
         }
         catch (Exception ex)
@@ -96,6 +102,24 @@ internal static class Program
         }
     }
 
+    private static AudioEndpoint? WaitForActiveEndpoint(string deviceNameFilter, TimeSpan timeout)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        int reconnectAttempt = 0;
+        while (stopwatch.Elapsed < timeout)
+        {
+            AudioEndpoint? endpoint = AudioEndpoint.Find(deviceNameFilter, activeOnly: true);
+            if (endpoint is not null) return endpoint;
+
+            // The request is asynchronous. Reissuing it occasionally is harmless and
+            // helps adapters which discard the first request while waking the radio.
+            if (++reconnectAttempt % 8 == 0)
+                BluetoothAudioConnector.RequestReconnect(deviceNameFilter);
+            Thread.Sleep(250);
+        }
+        return null;
+    }
+
     private static void WriteLog(string message)
     {
         try
@@ -107,6 +131,168 @@ internal static class Program
             // The launcher must remain silent even if diagnostics cannot be written.
         }
     }
+}
+
+internal static class BluetoothAudioConnector
+{
+    private const uint DeviceStateMaskAll = 0x0000000F;
+    private const int ClsCtxAll = 23;
+    private const uint KsPropertyTypeGet = 0x00000001;
+    private const uint KsPropertyOneshotReconnect = 0;
+    private static readonly Guid KsPropertySetBluetoothAudio = new("7fa06c40-b8f6-4c7e-8556-e8c33a12e54d");
+    private static readonly Guid KsControlInterface = new("28F54685-06FD-11D2-B27A-00A0C9223196");
+
+    public static string RequestReconnect(string namePart)
+    {
+        var bluetoothDeviceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var enumerator = new MMDeviceEnumerator())
+        {
+            MMDeviceCollection endpoints = enumerator.EnumerateAudioEndPoints(DataFlow.All, (DeviceState)DeviceStateMaskAll);
+            foreach (MMDevice endpoint in endpoints)
+            {
+                try
+                {
+                    string name = endpoint.FriendlyName ?? string.Empty;
+                    string deviceName = endpoint.DeviceFriendlyName ?? string.Empty;
+                    if (!name.Contains(namePart, StringComparison.OrdinalIgnoreCase) &&
+                        !deviceName.Contains(namePart, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    DeviceTopology topology = endpoint.DeviceTopology;
+                    for (uint index = 0; index < topology.ConnectorCount; index++)
+                    {
+                        Connector connector = topology.GetConnector(index);
+                        string connectedDeviceId;
+                        try { connectedDeviceId = connector.ConnectedToDeviceId; }
+                        catch { continue; }
+
+                        if (connectedDeviceId.StartsWith(@"{2}.\\?\bth", StringComparison.OrdinalIgnoreCase))
+                            bluetoothDeviceIds.Add(connectedDeviceId);
+                    }
+                }
+                catch
+                {
+                    // Stale Bluetooth endpoints can disappear while being enumerated.
+                }
+            }
+        }
+
+        if (bluetoothDeviceIds.Count == 0) return "no matching Bluetooth audio topology";
+
+        var results = new List<string>();
+        var nativeEnumerator = (IMMDeviceEnumeratorNative)new MMDeviceEnumeratorComObject();
+        try
+        {
+            foreach (string deviceId in bluetoothDeviceIds)
+            {
+                IMMDeviceNative? device = null;
+                object? activated = null;
+                try
+                {
+                    int getDeviceResult = nativeEnumerator.GetDevice(deviceId, out device);
+                    if (getDeviceResult < 0 || device is null)
+                    {
+                        results.Add($"GetDevice=0x{getDeviceResult:X8}");
+                        continue;
+                    }
+
+                    Guid interfaceId = KsControlInterface;
+                    int activateResult = device.Activate(ref interfaceId, ClsCtxAll, IntPtr.Zero, out activated);
+                    if (activateResult < 0 || activated is not IKsControl control)
+                    {
+                        results.Add($"Activate=0x{activateResult:X8}");
+                        continue;
+                    }
+
+                    var property = new KsProperty
+                    {
+                        Set = KsPropertySetBluetoothAudio,
+                        Id = KsPropertyOneshotReconnect,
+                        Flags = KsPropertyTypeGet
+                    };
+                    int propertyResult = control.KsProperty(
+                        ref property,
+                        Marshal.SizeOf<KsProperty>(),
+                        IntPtr.Zero,
+                        0,
+                        out _);
+                    results.Add($"KsProperty=0x{propertyResult:X8}");
+                }
+                catch (Exception ex)
+                {
+                    results.Add(ex.GetType().Name + ": " + ex.Message);
+                }
+                finally
+                {
+                    if (activated is not null && Marshal.IsComObject(activated)) Marshal.FinalReleaseComObject(activated);
+                    if (device is not null && Marshal.IsComObject(device)) Marshal.FinalReleaseComObject(device);
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FinalReleaseComObject(nativeEnumerator);
+        }
+
+        return $"targets={bluetoothDeviceIds.Count}, {string.Join(", ", results)}";
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KsProperty
+    {
+        public Guid Set;
+        public uint Id;
+        public uint Flags;
+    }
+
+    [ComImport]
+    [Guid("28F54685-06FD-11D2-B27A-00A0C9223196")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IKsControl
+    {
+        [PreserveSig]
+        int KsProperty(ref KsProperty property, int propertyLength, IntPtr propertyData, int dataLength, out int bytesReturned);
+        [PreserveSig]
+        int KsMethod(IntPtr method, int methodLength, IntPtr methodData, int dataLength, out int bytesReturned);
+        [PreserveSig]
+        int KsEvent(IntPtr eventData, int eventLength, IntPtr eventBuffer, int dataLength, out int bytesReturned);
+    }
+
+    [ComImport]
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceNative
+    {
+        [PreserveSig]
+        int Activate(ref Guid interfaceId, int classContext, IntPtr activationParameters, [MarshalAs(UnmanagedType.IUnknown)] out object activatedInterface);
+        [PreserveSig]
+        int OpenPropertyStore(int storageMode, out IntPtr properties);
+        [PreserveSig]
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig]
+        int GetState(out uint state);
+    }
+
+    [ComImport]
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceEnumeratorNative
+    {
+        [PreserveSig]
+        int EnumAudioEndpoints(int dataFlow, uint stateMask, out IntPtr devices);
+        [PreserveSig]
+        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDeviceNative device);
+        [PreserveSig]
+        int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDeviceNative device);
+        [PreserveSig]
+        int RegisterEndpointNotificationCallback(IntPtr client);
+        [PreserveSig]
+        int UnregisterEndpointNotificationCallback(IntPtr client);
+    }
+
+    [ComImport]
+    [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    private class MMDeviceEnumeratorComObject { }
 }
 
 internal static class AudioKeepAlive

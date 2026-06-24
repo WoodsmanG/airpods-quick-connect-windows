@@ -14,7 +14,8 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## Implementation references
 
-The keep-alive design was informed by these projects; their binaries and source code are not redistributed:
+The connection and keep-alive designs were informed by these projects; their binaries and source code are not redistributed:
 
+- https://github.com/shunf4/ToothTrayCli
 - https://github.com/Deimz/SoundKeeper
 - https://github.com/vrubleg/soundkeeper
